@@ -145,9 +145,9 @@ pub struct AuthChange {
 
 #[derive(Default)]
 pub struct AuthMemory {
-    values: BTreeMap<String, String>,
-    // Derived from `values` on every write. Voice eligibility reads the owner
-    // for each audio buffer; re-parsing the session JSON there wastes CPU.
+    // All windows use the one supported key. Cache its validated owner so
+    // voice eligibility never has to parse a session on the audio path.
+    session: Option<String>,
     owner: Option<String>,
     pub revision: u64,
 }
@@ -160,7 +160,7 @@ impl AuthMemory {
         if !Self::valid_key(key) {
             return Err("Unsupported session key".into());
         }
-        Ok(self.values.get(key).cloned())
+        Ok(self.session.clone())
     }
     pub fn owner(&self) -> Option<String> {
         self.owner.clone()
@@ -168,16 +168,6 @@ impl AuthMemory {
     /// Allocation-free comparison for hot paths.
     pub fn is_owner(&self, owner: &str) -> bool {
         self.owner.as_deref() == Some(owner)
-    }
-    fn parse_owner(&self) -> Option<String> {
-        self.values.values().find_map(|value| {
-            serde_json::from_str::<serde_json::Value>(value)
-                .ok()?
-                .get("user")?
-                .get("id")?
-                .as_str()
-                .map(str::to_owned)
-        })
     }
     pub fn write(
         &mut self,
@@ -187,7 +177,10 @@ impl AuthMemory {
         if !Self::valid_key(&key) {
             return Err("Unsupported session key".into());
         }
-        if let Some(raw) = &value {
+        if self.session == value {
+            return Ok(None);
+        }
+        let next_owner = if let Some(raw) = &value {
             if raw.len() > MAX_SESSION_BYTES {
                 return Err("Session exceeds size limit".into());
             }
@@ -196,29 +189,25 @@ impl AuthMemory {
             if !["access_token", "refresh_token"]
                 .iter()
                 .all(|key| parsed[key].as_str().is_some_and(|v| !v.is_empty()))
-                || !parsed["user"]["id"]
-                    .as_str()
-                    .is_some_and(|v| !v.is_empty() && v.len() <= 128)
             {
                 return Err("Invalid session".into());
             }
-        }
-        if self.values.get(&key) == value.as_ref() {
-            return Ok(None);
-        }
-        let previous_owner = self.owner.take();
-        if let Some(raw) = value {
-            self.values.insert(key, raw);
+            let id = parsed["user"]["id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128)
+                .ok_or("Invalid session")?;
+            Some(id.to_owned())
         } else {
-            self.values.remove(&key);
-        }
-        self.owner = self.parse_owner();
-        self.revision += 1;
-        let event = match self.owner() {
+            None
+        };
+        let event = match next_owner.as_deref() {
             None => "SIGNED_OUT",
-            Some(owner) if Some(owner.as_str()) != previous_owner.as_deref() => "SIGNED_IN",
+            Some(owner) if !self.is_owner(owner) => "SIGNED_IN",
             _ => "TOKEN_REFRESHED",
         };
+        self.session = value;
+        self.owner = next_owner;
+        self.revision += 1;
         Ok(Some(AuthChange {
             revision: self.revision,
             event,
@@ -424,6 +413,43 @@ mod tests {
         assert!(persist_workspace(&dir, b"three".to_vec(), &mut persisted).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn refresh_changes_the_session_once_and_invalid_writes_preserve_it() {
+        let mut memory = AuthMemory::default();
+        let key = "sb-cognuum-desktop-auth-token";
+        let session = |access: &str, id: &str| {
+            serde_json::json!({
+                "access_token": access, "refresh_token": "fixture", "user": { "id": id }
+            })
+            .to_string()
+        };
+        let fresh = session("new", "member");
+        memory
+            .write(key.into(), Some(session("old", "member")))
+            .unwrap();
+        let change = memory
+            .write(key.into(), Some(fresh.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!((change.revision, change.event), (2, "TOKEN_REFRESHED"));
+        assert!(memory
+            .write(key.into(), Some(fresh.clone()))
+            .unwrap()
+            .is_none());
+        assert!(memory.write("other".into(), Some(fresh.clone())).is_err());
+        for invalid in [
+            session("", "other"),
+            session("new", ""),
+            session("new", &"x".repeat(129)),
+            session(&"x".repeat(MAX_SESSION_BYTES), "other"),
+        ] {
+            assert!(memory.write(key.into(), Some(invalid)).is_err());
+        }
+        assert_eq!(memory.revision, 2);
+        assert_eq!(memory.read(key).unwrap(), Some(fresh));
+        assert!(memory.is_owner("member"));
+    }
+
     #[test]
     fn authentication_is_memory_only_and_revisions_do_not_echo_identical_writes() {
         let mut memory = AuthMemory::default();

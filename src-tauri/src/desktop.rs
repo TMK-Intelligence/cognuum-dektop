@@ -1,7 +1,11 @@
 use crate::{policy, workspace::*, Environment};
 use std::{
     fs,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
@@ -320,6 +324,33 @@ pub fn open(app: &tauri::AppHandle, target: Option<Url>) -> Result<(), String> {
     Ok(())
 }
 
+/// Each webview gets its own deadline, even when a window label is reused.
+/// A successful load or destruction wakes the timer and also cancels a
+/// navigation already queued on the UI thread.
+#[derive(Default)]
+struct InitialLoadFallback {
+    finished: AtomicBool,
+    cancelled: tokio::sync::Notify,
+}
+
+impl InitialLoadFallback {
+    fn cancel(&self) {
+        if !self.finished.swap(true, Ordering::SeqCst) {
+            self.cancelled.notify_one();
+        }
+    }
+
+    async fn timed_out(&self, delay: Duration) -> bool {
+        tokio::time::timeout(delay, self.cancelled.notified())
+            .await
+            .is_err()
+    }
+
+    fn claim(&self) -> bool {
+        !self.finished.swap(true, Ordering::SeqCst)
+    }
+}
+
 pub fn create(
     app: &tauri::AppHandle,
     label: &str,
@@ -342,8 +373,8 @@ pub fn create(
     let load_app = app.clone();
     let load_label = label.to_string();
     let load_origin = env.origin.clone();
-    let loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let loaded_event = loaded.clone();
+    let fallback = Arc::new(InitialLoadFallback::default());
+    let on_load = fallback.clone();
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(if env.channel == "production" {
             "Cognuum"
@@ -401,10 +432,16 @@ pub fn create(
             if policy::same_origin(payload.url(), &load_origin)
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
             {
-                loaded_event.store(true, Ordering::SeqCst);
+                on_load.cancel();
             }
         })
         .build()?;
+    let on_destroy = fallback.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            on_destroy.cancel();
+        }
+    });
     // The plugin's automatic restore is disabled for workspace labels. Restore
     // on the UI thread too, before showing, so cache locks never span a worker's
     // synchronous round-trip to the event loop during a multi-window open.
@@ -419,16 +456,26 @@ pub fn create(
             let _ = shown_window.set_focus();
         }
     })?;
-    let timeout_window = window.clone();
+    let timeout_app = app.clone();
+    let timeout_label = label.to_owned();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        if !loaded.load(Ordering::SeqCst) {
-            #[cfg(target_os = "windows")]
-            let fallback = "http://tauri.localhost/index.html";
-            #[cfg(not(target_os = "windows"))]
-            let fallback = "tauri://localhost/index.html";
-            let _ = timeout_window.navigate(Url::parse(fallback).expect("fallback URL"));
+        if !fallback.timed_out(Duration::from_secs(30)).await {
+            return;
         }
+        let handle = timeout_app.clone();
+        let _ = timeout_app.run_on_main_thread(move || {
+            if !fallback.claim() {
+                return;
+            }
+            let Some(window) = handle.get_webview_window(&timeout_label) else {
+                return;
+            };
+            #[cfg(target_os = "windows")]
+            let url = "http://tauri.localhost/index.html";
+            #[cfg(not(target_os = "windows"))]
+            let url = "tauri://localhost/index.html";
+            let _ = window.navigate(Url::parse(url).expect("fallback URL"));
+        });
     });
     Ok(window)
 }
@@ -478,5 +525,36 @@ pub fn window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             save(app, None)
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_completion_cancels_the_initial_load_timer_before_it_starts() {
+        let fallback = InitialLoadFallback::default();
+        fallback.cancel();
+        assert!(!tauri::async_runtime::block_on(
+            fallback.timed_out(Duration::ZERO)
+        ));
+        assert!(!fallback.claim());
+    }
+
+    #[test]
+    fn closing_or_loading_after_timeout_cancels_only_the_queued_navigation() {
+        let closed = InitialLoadFallback::default();
+        assert!(tauri::async_runtime::block_on(
+            closed.timed_out(Duration::ZERO)
+        ));
+        closed.cancel();
+        let reopened = InitialLoadFallback::default();
+        assert!(!closed.claim());
+        assert!(tauri::async_runtime::block_on(
+            reopened.timed_out(Duration::ZERO)
+        ));
+        assert!(reopened.claim());
+        assert!(!reopened.claim());
     }
 }
