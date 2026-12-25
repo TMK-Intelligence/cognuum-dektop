@@ -8,6 +8,9 @@ src-tauri/gen/
 *.pem
 .DS_Store
 release-config.json
+src-tauri/Entitlements.release.plist
+src-tauri/embedded.provisionprofile
+*.provisionprofile
 release-artifacts/
 preview-config.json
 preview-artifacts/
