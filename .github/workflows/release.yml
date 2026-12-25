@@ -65,6 +65,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          # Optional. With it the Mac build carries the keychain entitlement
+          # device unlock needs; without it that feature reports unavailable.
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
           WINDOWS_SIGN_COMMAND: ${{ vars.WINDOWS_SIGN_COMMAND }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -77,10 +80,19 @@ jobs:
       - name: Verify Apple signature and notarization
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          EXPECT_DEVICE_UNLOCK: ${{ secrets.APPLE_PROVISIONING_PROFILE != '' }}
         run: |
           for app in src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app; do
             codesign --verify --deep --strict "$app"
             xcrun stapler validate "$app"
+            # A profile was supplied: the signed app must actually carry it and
+            # the keychain entitlement, or device unlock would silently be off.
+            if [ "$EXPECT_DEVICE_UNLOCK" = true ]; then
+              test -f "$app/Contents/embedded.provisionprofile"
+              entitlements=$(codesign -d --entitlements - --xml "$app")
+              grep -q 'keychain-access-groups' <<<"$entitlements"
+            fi
           done
       - name: Verify Windows installer signature
         if: runner.os == 'Windows'

@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../src-tauri/src/desktop-runtime.js', import.meta.url), 'utf8');
 const origin = 'https://access.cognuum.com';
-const metadata = { version: '0.3.0-preview.1', workspace: { protocol: 1, windowLabel: 'main', maxWindows: 8 }, voice: { protocol: 1, language: 'en' } };
+const metadata = { version: '0.3.0-preview.1', workspace: { protocol: 1, windowLabel: 'main', maxWindows: 8 }, voice: { protocol: 1, language: 'en' }, unlock: { protocol: 1, method: 'touch-id' } };
 function install({ pageOrigin = origin, ready = true, embedded = false, fixedSpeech = false } = {}) {
   const browserSpeech = function BrowserSpeech() {};
   const window = { SpeechRecognition: browserSpeech, webkitSpeechRecognition: browserSpeech };
@@ -36,6 +36,8 @@ test('native windows advertise Max while the unsupported browser speech mic is a
   assert.equal(Object.isFrozen(window.__COGNUUM_DESKTOP__), true);
   assert.throws(() => { window.__COGNUUM_DESKTOP__.workspace.windowLabel = 'workspace-1'; });
   assert.throws(() => { window.__COGNUUM_DESKTOP__.voice.protocol = 2; });
+  assert.deepEqual({ ...window.__COGNUUM_DESKTOP__.unlock }, { protocol: 1, method: 'touch-id' });
+  assert.throws(() => { window.__COGNUUM_DESKTOP__.unlock.method = 'none'; });
   assert.throws(() => Object.defineProperty(window, 'SpeechRecognition', { value: function () {} }));
 });
 

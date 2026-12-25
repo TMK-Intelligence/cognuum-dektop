@@ -63,7 +63,50 @@ the app during sign-in deliberately requires starting again.
 
 Persistent login reuses the platform's opt-in HttpOnly “Remember me” cookie.
 Test a full process quit/relaunch on each OS; never restore persistent refresh
-tokens through localStorage or unencrypted native files.
+tokens through localStorage or unencrypted native files. The one durable form
+of a session this shell keeps is the sealed copy of opt-in device unlock,
+described below.
+
+## Device unlock (protocol 1)
+
+After a full sign-in a member can turn on **Unlock with Touch ID** (Mac) or
+**Unlock with Windows Hello** in Settings → Account → Desktop app. From then on,
+quitting and reopening Cognuum asks for one touch instead of the password and
+two-step code. The session that comes back is the one Supabase Auth issued; the
+shell never mints, upgrades or edits a token, and the platform's server-side
+assurance checks apply to it unchanged. Design record:
+`docs/security/2026-12-25-desktop-device-unlock.md` in the platform repository.
+
+- **What is stored.** `unlock.json` in the app config directory: the account id,
+  the method, the vault *public* key and a sealed box holding the live session.
+  Sealing needs only the public key, so each token refresh re-seals the rotated
+  session without a prompt. The file never contains a token or the secret key.
+- **Where the secret key lives.** macOS: one data-protection keychain item
+  behind `biometryCurrentSet`, this device only; there is no password fallback,
+  and changing the enrolled fingerprints ends the enrolment. Windows: encrypted
+  under a key derived from a Windows Hello signature (TPM-backed where present);
+  Hello's own PIN counts as a Hello gesture and cannot be excluded.
+- **What ends it.** Sign-out drops the sealed copy (the next full sign-in by
+  the same account arms it again, with no prompt). Another account signing in
+  removes the enrolment and its key. Thirty days after the last full sign-in the
+  copy is refused and deleted, however often the session refreshed. A server
+  revocation needs no local rule: the restored refresh token is rejected.
+- **Remember me.** Device unlock replaces it on that installation: the hosted
+  app clears the cookie when unlock is turned on and never restores from it
+  while unlock is enabled.
+- **Bridge.** Four more commands (`desktop_unlock_status`, `_enable`,
+  `_disable`, `desktop_unlock`), bound to the same exact origin and windows.
+  None takes or returns session material; a restored session is read through
+  the existing `desktop_auth_read` under the existing lease.
+- **Mac builds.** Needs a Developer ID build that embeds a provisioning profile
+  for the channel's bundle identifier (see Signing). Unsigned previews and
+  development builds report it as unavailable and write nothing; they must never
+  carry the restricted entitlements, which would stop an ad-hoc build launching.
+- **Windows builds.** Works in unsigned previews: Hello needs no entitlement.
+
+`cargo test` covers every vault rule against a stand-in for the platform
+(`src-tauri/src/unlock.rs`). The Touch ID and Hello paths themselves cannot run
+in CI and are qualified on real installations (Release acceptance).
 
 ## Multiple windows
 
@@ -156,13 +199,15 @@ to enable it. Older installers continue using their browser download behavior.
 
 - Only the exact channel origin can navigate inside the main webview. Other HTTPS
   pages open in the system browser. File/javascript/other custom schemes are denied.
-- Only the exact channel origin in `main` / `workspace-*` receives eight narrow
+- Only the exact channel origin in `main` / `workspace-*` receives twelve narrow
   commands for in-memory session read/write, authentication locking and workspace
-  readiness, PDF saving and opt-in voice sessions, plus scoped event subscription. Native menus own window
+  readiness, PDF saving, opt-in voice sessions and opt-in device unlock, plus scoped
+  event subscription. Native menus own window
   creation and updates. No remote shell, general filesystem or window-management
   capability exists.
 - All windows share one session in native process memory. Per-window sessionStorage
-  mirrors remain; tokens never enter workspace files or localStorage. A native lock
+  mirrors remain; tokens never enter workspace files or localStorage, and the only
+  durable copy is the sealed device-unlock vault a member turns on. A native lock
   serializes Supabase refresh operations and releases abandoned leases on document
   navigation/window destruction. Notifications carry only a revision and event name.
 - `workspace.json` stores the account ID and sanitized product routes; the window
@@ -200,6 +245,7 @@ Configure these **secret names** (never commit values):
 | `APPLE_CERTIFICATE` | Base64 Developer ID Application certificate export |
 | `APPLE_CERTIFICATE_PASSWORD` | Certificate export password |
 | `APPLE_ID`, `APPLE_PASSWORD` | Notarization account and app-specific password |
+| `APPLE_PROVISIONING_PROFILE` | Optional. Base64 Developer ID provisioning profile for this environment's bundle identifier; enables device unlock on Mac |
 | `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID` | Optional Windows signing-provider identity |
 
 Environment **variables**: `TAURI_UPDATER_PUBLIC_KEY`, `APPLE_SIGNING_IDENTITY`,
@@ -210,6 +256,15 @@ an encrypted/password-manager-controlled location. The developer owns this key;
 losing it requires shipping a new trusted app. Apple Developer organization
 membership, certificate issuance and notarization access remain necessary even
 with an existing D-U-N-S number.
+
+Device unlock on Mac needs one more thing than signing: in the Apple Developer
+portal register the App IDs `com.cognuum.desktop` and `com.cognuum.desktop.staging`,
+create a **Developer ID** provisioning profile for each, and store each as the
+base64 `APPLE_PROVISIONING_PROFILE` secret of its own environment
+(`base64 -i Cognuum.provisionprofile | pbcopy`). The release then signs with
+`<team>.<bundle id>` as application identifier and keychain access group, embeds
+the profile, and fails if the signed app does not carry both. Leave the secret
+unset to ship a signed Mac build without device unlock.
 
 For Windows choose a signing service that supports the company's legal
 jurisdiction. `WINDOWS_SIGN_SETUP` installs its pinned CLI; `WINDOWS_SIGN_COMMAND`
@@ -243,7 +298,20 @@ tampered artifact; unit tests and unsigned app launches cannot establish that.
 On a real Mac and Windows PC test: install/uninstall, password and Google login,
 MFA, sign-out, remembered login after process restart, PDFs, chart export, uploads,
 podcast audio, AI streaming, sleep/wake, network loss/reconnect, external links,
-keyboard shortcuts, and update/restart. Confirm production release identity at
+keyboard shortcuts, and update/restart.
+
+Device unlock, on each OS with a two-step account: turn it on (one prompt on
+Mac; two on Windows, one to create the Hello key and one to use it) and confirm
+Remember me is no longer offered; quit and relaunch, unlock with one touch and land signed in at
+the two-step level with all saved windows; cancel the prompt and sign in with
+the password instead; leave the app open past an hourly token refresh, quit,
+and unlock again; sign out and confirm the next launch asks for the password
+and code, then that one touch works again after it; sign in as a second account
+and confirm the first account's unlock is gone; turn it off and confirm
+`unlock.json` and the keychain item / Hello credential are removed. Mac only:
+add a fingerprint and confirm the next launch falls back to a full sign-in; on
+a Mac without Touch ID and on an unsigned preview confirm nothing is offered.
+Windows only: confirm the Hello dialog comes to the front. Confirm production release identity at
 https://access.cognuum.com/api/release and record web SHA plus native version.
 Browser automation alone is not verification of WKWebView/WebView2.
 

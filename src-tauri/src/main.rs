@@ -3,6 +3,13 @@
 mod desktop;
 mod downloads;
 mod policy;
+mod session;
+mod unlock;
+mod unlock_bridge;
+#[cfg(target_os = "macos")]
+mod unlock_macos;
+#[cfg(windows)]
+mod unlock_windows;
 mod voice;
 mod voice_audio;
 mod voice_protocol;
@@ -129,7 +136,11 @@ fn main() {
             desktop::desktop_workspace_ready,
             downloads::desktop_save_pdf,
             voice::desktop_voice_start,
-            voice::desktop_voice_control
+            voice::desktop_voice_control,
+            unlock_bridge::desktop_unlock_status,
+            unlock_bridge::desktop_unlock_enable,
+            unlock_bridge::desktop_unlock_disable,
+            unlock_bridge::desktop_unlock
         ])
         .on_window_event(desktop::window_event)
         .setup(|app| {
@@ -153,6 +164,7 @@ fn main() {
             }
             app.manage(env.clone());
             app.manage(voice::VoiceState::default());
+            app.manage(unlock_bridge::Unlock::new(app.handle()));
             app.manage(workspace::WorkspaceState::new(desktop::load(
                 app.handle(),
                 &env.origin,

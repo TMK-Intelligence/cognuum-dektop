@@ -9,6 +9,10 @@ fn main() {
             "desktop_save_pdf",
             "desktop_voice_start",
             "desktop_voice_control",
+            "desktop_unlock_status",
+            "desktop_unlock_enable",
+            "desktop_unlock_disable",
+            "desktop_unlock",
         ]),
     ))
     .expect("Could not build the desktop permission manifest");

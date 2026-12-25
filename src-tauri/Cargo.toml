@@ -24,6 +24,26 @@ url = "2"
 base64 = "0.22"
 cpal = "0.16"
 sherpa-onnx = "=1.13.8"
+# Device unlock (src/unlock.rs): the sealed copy of the session.
+crypto_box = { version = "0.9", features = ["seal"] }
+zeroize = "1"
+
+# The vault secret's custody is per platform; see unlock_macos.rs / unlock_windows.rs.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", features = ["OSX_10_15"] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Foundation", "Security_Credentials", "Security_Cryptography", "Storage_Streams"] }
+crypto_secretbox = "0.1"
+hkdf = "0.12"
+sha2 = "0.10"
+
+# The Windows key wrap is pure; its tests run on every host.
+[dev-dependencies]
+crypto_secretbox = "0.1"
+hkdf = "0.12"
+sha2 = "0.10"
 
 [profile.release]
 codegen-units = 1

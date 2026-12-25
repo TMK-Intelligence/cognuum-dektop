@@ -55,6 +55,9 @@ pub fn desktop_auth_write(
         .map_err(|_| "Session unavailable")?
         .write(key, value)?;
     if let Some(change) = change {
+        // The device-unlock vault follows every accepted write: it re-seals a
+        // rotated session, and drops its copy on sign-out or account change.
+        crate::unlock_bridge::session_changed(app, change.event);
         let owner = state.auth.lock().expect("session").owner();
         let changed_account = state
             .ready_owner
@@ -360,7 +363,8 @@ pub fn create(
     let env = app.state::<Environment>().inner().clone();
     let metadata = serde_json::json!({ "version":app.package_info().version.to_string(), "channel":env.channel, "scheme":env.scheme,
         "workspace": {"protocol":1,"windowLabel":label,"maxWindows":MAX_WINDOWS},
-        "downloads": {"protocol":1}, "voice": {"protocol":1,"language":"en","commandPrefix":"max","inputMeter":true,"streaming":1,"singleWindow":true} });
+        "downloads": {"protocol":1}, "voice": {"protocol":1,"language":"en","commandPrefix":"max","inputMeter":true,"streaming":1,"singleWindow":true},
+        "unlock": {"protocol":1,"method":crate::unlock_bridge::METHOD} });
     let origin_json = serde_json::to_string(&env.origin).expect("origin JSON");
     let script = format!(
         "{}({metadata}, {origin_json});",
