@@ -1,4 +1,8 @@
-//! Workspace metadata is durable; authentication is deliberately process-memory only.
+//! Workspace metadata is durable; authentication held here is deliberately
+//! process-memory only. The one durable form of a session is the sealed copy
+//! the opt-in device-unlock vault keeps (`unlock.rs`), which this module never
+//! reads or writes.
+use crate::session::session_owner;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -9,7 +13,8 @@ use url::Url;
 
 pub const MAX_WINDOWS: usize = 8;
 pub const AUTH_EVENT: &str = "cognuum-desktop-auth";
-const MAX_SESSION_BYTES: usize = 64 * 1024;
+/// The one key every window's SDK storage adapter reads and writes.
+pub const SESSION_KEY: &str = "sb-cognuum-desktop-auth-token";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct SavedWindow {
@@ -154,7 +159,7 @@ pub struct AuthMemory {
 
 impl AuthMemory {
     fn valid_key(key: &str) -> bool {
-        key == "sb-cognuum-desktop-auth-token"
+        key == SESSION_KEY
     }
     pub fn read(&self, key: &str) -> Result<Option<String>, String> {
         if !Self::valid_key(key) {
@@ -180,25 +185,10 @@ impl AuthMemory {
         if self.session == value {
             return Ok(None);
         }
-        let next_owner = if let Some(raw) = &value {
-            if raw.len() > MAX_SESSION_BYTES {
-                return Err("Session exceeds size limit".into());
-            }
-            let parsed: serde_json::Value =
-                serde_json::from_str(raw).map_err(|_| "Invalid session")?;
-            if !["access_token", "refresh_token"]
-                .iter()
-                .all(|key| parsed[key].as_str().is_some_and(|v| !v.is_empty()))
-            {
-                return Err("Invalid session".into());
-            }
-            let id = parsed["user"]["id"]
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 128)
-                .ok_or("Invalid session")?;
-            Some(id.to_owned())
-        } else {
-            None
+        // The same predicate admits a session to the device-unlock vault.
+        let next_owner = match &value {
+            Some(raw) => Some(session_owner(raw)?),
+            None => None,
         };
         let event = match next_owner.as_deref() {
             None => "SIGNED_OUT",
@@ -441,7 +431,7 @@ mod tests {
             session("", "other"),
             session("new", ""),
             session("new", &"x".repeat(129)),
-            session(&"x".repeat(MAX_SESSION_BYTES), "other"),
+            session(&"x".repeat(crate::session::MAX_SESSION_BYTES), "other"),
         ] {
             assert!(memory.write(key.into(), Some(invalid)).is_err());
         }

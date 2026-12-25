@@ -43,6 +43,10 @@
             "allow-desktop-save-pdf",
             "allow-desktop-voice-start",
             "allow-desktop-voice-control",
+            "allow-desktop-unlock-status",
+            "allow-desktop-unlock-enable",
+            "allow-desktop-unlock-disable",
+            "allow-desktop-unlock",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
           ]
